@@ -1,0 +1,302 @@
+from pickle import FALSE
+import MetaTrader5 as mt5
+import time
+from trade_module import send_market_order, close_position
+from logging_module import setup_logging
+import pandas as pd
+import talib # Import TA-Lib
+from datetime import datetime
+from backtesting_framework import run_indicator_optimization
+from mysql_params import load_latest_params, load_last_backtest_date, save_last_backtest_date
+
+# Setup logging
+logger = setup_logging()
+
+BACKTEST_LOOKBACK_DAYS = 1
+DEFAULT_PARAMS = {
+    "fast_ema": 15,
+    "slow_ema": 30,
+    "rsi_period": 10,
+    "rsi_overbought": 70,
+    "rsi_oversold": 20
+}
+
+# Define the indicator-based strategy function
+def indicator_strategy(data, fast_ema_period, slow_ema_period, rsi_period, rsi_overbought, rsi_oversold):
+    if len(data) < max(fast_ema_period, slow_ema_period, rsi_period):
+        return 0 # No signal if not enough data
+
+    data['fast_ema'] = talib.EMA(data['close'], timeperiod=fast_ema_period)
+    data['slow_ema'] = talib.EMA(data['close'], timeperiod=slow_ema_period)
+    data['rsi'] = talib.RSI(data['close'], timeperiod=rsi_period)
+
+    print(f"fast_ema -1: {data['fast_ema'].iloc[-1]}")
+    print(f"slow_ema -1: {data['slow_ema'].iloc[-1]}")
+    print(f"rsi : {data['rsi'].iloc[-1]}")
+    print(data['fast_ema'].iloc[-1] > data['slow_ema'].iloc[-1])
+    
+
+    # Buy signal: fast EMA is above slow EMA, and RSI is not overbought
+    if data['fast_ema'].iloc[-1] > data['slow_ema'].iloc[-1] and \
+       data['rsi'].iloc[-1] < rsi_overbought:
+        return 1 # Buy
+    # Sell signal: fast EMA is below slow EMA, and RSI is not oversold
+    elif data['fast_ema'].iloc[-1] < data['slow_ema'].iloc[-1] and \
+         data['rsi'].iloc[-1] > rsi_oversold:
+        return 0 # Sell/Close position
+    
+    return 0 # Hold or no action
+
+
+def load_best_params(symbol):
+    try:
+        return load_latest_params(symbol, timeframe=mt5.TIMEFRAME_M1)
+    except Exception as exc:
+        logger.error(f"[{symbol}] Failed to load best params from MySQL: {exc}")
+        return None
+
+
+def run_daily_backtest(symbol, timeframe):
+    end_dt = datetime.now()
+    start_dt = end_dt - pd.Timedelta(days=BACKTEST_LOOKBACK_DAYS)
+    result = run_indicator_optimization(symbol, timeframe, start_dt, end_dt)
+    if result and result.get("best_params"):
+        merged = {**result["best_params"], **result.get("best_metrics", {})}
+        logger.info(f"[{symbol}] Best params updated from daily backtest: {result['best_params']}")
+        return merged
+    logger.warning(f"[{symbol}] Daily backtest did not return best params. Using existing/default params.")
+    return None
+
+def main(trade_action_sleep_duration=900): # Default sleep duration after a trade action in seconds
+    # --- MT5 Initialization with Retry Logic ---
+    max_init_retries = 5
+    init_retry_delay = 10 # seconds
+    for i in range(max_init_retries):
+        if mt5.initialize():
+            logger.info("MetaTrader5 connection established successfully!")
+            break
+        else:
+            logger.error(f"initialize() failed, error code = {mt5.last_error()}. Retrying in {init_retry_delay}s...")
+            time.sleep(init_retry_delay)
+    else:
+        logger.error(f"Failed to initialize MetaTrader5 after {max_init_retries} attempts. Exiting.")
+        return
+
+    # symbols_to_trade = ["XAUUSDc", "BTCUSDc"] # Define multiple symbols
+    # symbols_to_trade = ["XAUUSDc"] # Define multiple symbols
+    symbols_to_trade = ["BTCUSDm"]
+
+    # Define symbol-specific settings for volume, SL, TP
+    symbol_settings = {
+        "XAUUSDc": {"volume": 0.01, "sl_value": 2.4, "tp_value": 2.5, "is_percentage": False},
+        # "BTCUSDc": {"volume": 0.01, "sl_value": 0.0004, "tp_value": 0.0008, "is_percentage": True} # Example: 0.1% SL, 0.2% TP
+        "BTCUSDc": {"volume": 0.01, "sl_value": 480, "tp_value": 500, "is_percentage": False},
+        "BTCUSDm": {"volume": 0.01, "sl_value": 24, "tp_value": 25, "is_percentage": False}
+    }
+
+
+    # Dictionary to keep track of order state (is_order, sl, tp) per symbol
+    order_states = {symbol: {"is_order": False, "sl": 0, "tp": 0} for symbol in symbols_to_trade}
+
+    logger.info(f"Monitoring multiple symbols with indicator-based strategy: {symbols_to_trade}...")
+
+    try:
+        last_backtest_date = load_last_backtest_date()
+    except Exception as exc:
+        logger.error(f"Failed to load backtest date from MySQL: {exc}")
+        last_backtest_date = None
+    best_params_cache = {symbol: load_best_params(symbol) for symbol in symbols_to_trade}
+
+    # Trading loop
+    while True: # Run continuously for paper trading
+        time.sleep(5) # Check every 5 seconds
+
+        # today = datetime.now().date()
+        # if last_backtest_date != today:
+        #     logger.info(f"Running daily backtest for {today}...")
+        #     for symbol in symbols_to_trade:
+        #         best_params_cache[symbol] = run_daily_backtest(symbol, mt5.TIMEFRAME_M1) or load_best_params(symbol)
+        #     last_backtest_date = today
+        #     try:
+        #         save_last_backtest_date(last_backtest_date)
+        #     except Exception as exc:
+        #         logger.error(f"Failed to save backtest date to MySQL: {exc}")
+
+        for symbol in symbols_to_trade:
+                best_params_cache[symbol] = load_best_params(symbol)
+
+        for symbol in symbols_to_trade:
+            # Define parameters for the indicator strategy from daily backtest
+            symbol_params = best_params_cache.get(symbol) or DEFAULT_PARAMS
+
+            # net_profit = symbol_params.get("net_profit")
+            # if net_profit is not None and net_profit < 0:
+            #     logger.info(f"[{symbol}] Skipping trading because net_profit < 0 from backtest: {net_profit}")
+            #     continue
+            
+            fast_ema_period = symbol_params["fast_ema"]
+            slow_ema_period = symbol_params["slow_ema"]
+            rsi_period = symbol_params["rsi_period"]
+            rsi_overbought = symbol_params["rsi_overbought"]
+            rsi_oversold = symbol_params["rsi_oversold"]
+            
+            settings = symbol_settings.get(symbol)
+            if not settings:
+                logger.warning(f"No settings defined for symbol {symbol}. Skipping trading for this symbol.")
+                continue
+
+            # --- Data Retrieval with Retry Logic ---
+            max_loop_data_retries = 3
+            loop_data_retry_delay = 5 # seconds
+            rates = None
+            symbol_info = None
+
+            for i in range(max_loop_data_retries):
+                # Use a lookback period sufficient for all indicators (e.g., max of fast_ema, slow_ema, rsi_period)
+                min_period_needed = max(fast_ema_period, slow_ema_period, rsi_period)
+                rates = mt5.copy_rates_from_pos(symbol, mt5.TIMEFRAME_M1, 0, min_period_needed + 5)
+                if rates is not None:
+                    logger.info(f"[{symbol}] Historical data retrieved successfully in trading loop.")
+                    break
+                else:
+                    logger.warning(f"[{symbol}] Failed to get historical data (error code = {mt5.last_error()}). Retrying in {loop_data_retry_delay}s...")
+                    time.sleep(loop_data_retry_delay)
+            else:
+                logger.error(f"[{symbol}] Failed to get historical data after {max_loop_data_retries} attempts. Skipping trading cycle for this symbol.")
+                continue
+
+            for i in range(max_loop_data_retries):
+                symbol_info = mt5.symbol_info_tick(symbol)
+                if symbol_info is not None:
+                    logger.info(f"[{symbol}] Symbol info retrieved successfully in trading loop.")
+                    break
+                else:
+                    logger.warning(f"[{symbol}] Failed to get symbol info (error code = {mt5.last_error()}). Retrying in {loop_data_retry_delay}s...")
+                    time.sleep(loop_data_retry_delay)
+            else:
+                logger.error(f"[{symbol}] Failed to get symbol info after {max_loop_data_retries} attempts. Skipping trading cycle for this symbol.")
+                continue
+
+            data_for_prediction = pd.DataFrame(rates)
+            data_for_prediction['time'] = pd.to_datetime(data_for_prediction['time'], unit='s')
+            data_for_prediction.set_index('time', inplace=True)
+
+            current_ask = symbol_info.ask
+            current_bid = symbol_info.bid
+            current_last = current_bid
+            
+            print(f"current_last: {current_last}")
+
+            # Retrieve order state for the current symbol
+            current_order_state = order_states[symbol]
+            print(f"current_order_state: {current_order_state}")
+
+            # Custom Stop Loss / Take Profit check
+            if current_order_state["is_order"]:
+                logger.info(f"[{symbol}] current last: {current_last}, sl: {current_order_state['sl']:.4f}, tp: {current_order_state['tp']:.4f}")
+                if current_last <= current_order_state["sl"]:
+                    current_order_state["is_order"] = False
+                    logger.info(f"[{symbol}] STOP LOSS triggered. Sleeping {trade_action_sleep_duration} seconds.")
+                    time.sleep(trade_action_sleep_duration)
+                    continue
+                
+                if current_last >= current_order_state["tp"]:
+                    current_order_state["is_order"] = False
+                    logger.info(f"[{symbol}] TAKE PROFIT triggered. Sleeping {trade_action_sleep_duration} seconds.")
+                    time.sleep(trade_action_sleep_duration)
+                    continue
+
+            # --- Get Signal from Indicator Strategy ---
+            signal = None
+            try:
+                signal = indicator_strategy(data_for_prediction.copy(), fast_ema_period, slow_ema_period, rsi_period, rsi_overbought, rsi_oversold)
+                logger.info(f"[{symbol}] Current Bid: {current_bid}, Ask: {current_ask}. Indicator Strategy Signal: {signal}")
+            except Exception as e:
+                logger.error(f"[{symbol}] Error during indicator strategy signal generation: {e}. Skipping trade decision.")
+                continue
+
+            if signal is None:
+                logger.warning(f"[{symbol}] Could not generate an indicator strategy signal. Skipping trade decision.")
+                continue
+
+            # --- Get Open Positions with Retry Logic ---
+            max_positions_retries = 3
+            positions_retry_delay = 5 # seconds
+            open_positions = None
+
+            for i in range(max_positions_retries):
+                open_positions = mt5.positions_get(symbol=symbol)
+                if open_positions is not None:
+                    logger.info(f"[{symbol}] Open positions retrieved successfully.")
+                    break
+                else:
+                    logger.warning(f"[{symbol}] Failed to get open positions (error code = {mt5.last_error()}). Retrying in {positions_retry_delay}s...")
+                    time.sleep(positions_retry_delay)
+            else:
+                logger.error(f"[{symbol}] Failed to get open positions after {max_positions_retries} attempts. Skipping trade execution for this symbol.")
+                continue
+
+            # Ensure open_positions is an empty tuple if no positions are open
+            if open_positions is None: # This can happen if positions_get returns an error/None
+                open_positions = () # Treat as no open positions for safety
+
+            # --- Live Trading Logic based on Indicator Strategy Signal with Error Handling ---
+            try:
+                if signal == 1 and not open_positions: # Buy signal and no open positions
+                    logger.info(f"[{symbol}] Indicator Strategy predicts UP. BUY signal detected at {current_ask}")
+                    
+                    # Dynamic SL/TP calculation based on symbol settings
+                    if settings["is_percentage"]:
+                        sl_price = current_ask * (1 - settings["sl_value"])
+                        tp_price = current_ask * (1 + settings["tp_value"])
+                    else:
+                        sl_price = current_ask - settings["sl_value"]
+                        tp_price = current_ask + settings["tp_value"]
+
+                    if current_order_state["is_order"]:
+                        logger.info(f"[{symbol}] current last: {current_last}, sl: {current_order_state['sl']:.4f}, tp: {current_order_state['tp']:.4f}")
+                        if current_last <= current_order_state["sl"]:
+                            current_order_state["is_order"] = False
+                            logger.info(f"[{symbol}] STOP LOSS triggered. Sleeping {trade_action_sleep_duration} seconds.")
+                            time.sleep(trade_action_sleep_duration)
+                            continue
+                        
+                        if current_last >= current_order_state["tp"]:
+                            current_order_state["is_order"] = False
+                            logger.info(f"[{symbol}] TAKE PROFIT triggered. Sleeping {trade_action_sleep_duration} seconds.")
+                            time.sleep(trade_action_sleep_duration)
+                            continue
+                    else:
+                        result = send_market_order(symbol, settings["volume"], mt5.ORDER_TYPE_BUY, current_ask, sl=sl_price, tp=tp_price)
+                        if result.retcode == mt5.TRADE_RETCODE_DONE:
+                            logger.info(f"[{symbol}] BUY order placed successfully! Ticket: {result.order}")
+                            current_order_state["is_order"] = True
+                            current_order_state["sl"] = sl_price
+                            current_order_state["tp"] = tp_price
+                        else:
+                            logger.error(f"[{symbol}] Failed to place BUY order: {result.comment}, Retcode: {result.retcode}")
+
+                        logger.info(f"[{symbol}] Sleep 180 seconds after buy position.")
+                        time.sleep(180)
+                elif signal == 0 and open_positions: # Sell signal (close existing BUY positions)
+                    logger.info(f"[{symbol}] Indicator Strategy predicts DOWN/SAME. SELL signal detected (closing existing position)")
+                    for pos in open_positions:
+                        if pos.type == mt5.ORDER_TYPE_BUY: # Only close BUY positions
+                            result = close_position(position=pos, price=current_bid)
+                            if result.retcode == mt5.TRADE_RETCODE_DONE:
+                                logger.info(f"[{symbol}] Closed BUY position successfully! Ticket: {result.order}")
+                            else:
+                                logger.error(f"[{symbol}] Failed to close BUY position: {result.comment}, Retcode: {result.retcode}")
+                            current_order_state["is_order"] = False
+                            logger.info(f"[{symbol}] Sleep {trade_action_sleep_duration} seconds after closing position.")
+                            time.sleep(trade_action_sleep_duration) # Pause after closing a position
+                else:
+                    logger.info(f"[{symbol}] No trading action taken based on ML prediction.")
+            except Exception as e:
+                logger.error(f"[{symbol}] Error during trade execution: {e}. Skipping to next symbol.")
+                continue
+
+    mt5.shutdown() # Only one shutdown call at the very end
+
+if __name__ == "__main__":
+    main() # Run main with default trade action sleep duration of 900 seconds

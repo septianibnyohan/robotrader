@@ -1,0 +1,20 @@
+{
+  "symbol": "XAUUSDc",
+  "timeframe": 1,
+  "start_dt": "2026-01-15T00:00:00.276631",
+  "end_dt": "2026-01-16T00:00:00.276631",
+  "generated_at": "2026-01-16T00:13:50.505641",
+  "best_params": {
+    "fast_ema": 20,
+    "slow_ema": 40,
+    "rsi_period": 12,
+    "rsi_overbought": 70.0,
+    "rsi_oversold": 15.0
+  },
+  "best_metrics": {
+    "net_profit": 0.4691960000018298,
+    "profit_factor": 2.0585501439393377,
+    "win_rate": 73.52941176470588,
+    "max_drawdown": 0.46389540583804273
+  }
+}

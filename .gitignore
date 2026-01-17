@@ -1,0 +1,28 @@
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.egg-info/
+*.egg
+*.whl
+
+# Virtual environments
+venv/
+.venv/
+**/venv/
+
+# Environment files
+.env
+.env.*
+
+# Logs
+*.log
+
+# Local data/artifacts
+robotrader/best_params/
+*.7z
+
+# IDEs
+.vscode/
+.idea/

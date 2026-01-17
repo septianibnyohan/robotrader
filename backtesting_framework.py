@@ -1,0 +1,383 @@
+import MetaTrader5 as mt5
+import pandas as pd
+from datetime import datetime
+import talib # Import TA-Lib
+import time
+import logging
+from mysql_params import save_best_params
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler("backtesting_log.log"),
+        logging.StreamHandler()
+    ]
+)
+
+# Define the indicator-based strategy function outside the class
+def indicator_strategy(data, fast_ema_period, slow_ema_period, rsi_period, rsi_overbought, rsi_oversold):
+    # Ensure we have enough data for calculations
+    if len(data) < max(fast_ema_period, slow_ema_period, rsi_period):
+        return 0 # No signal if not enough data
+
+    data['fast_ema'] = talib.EMA(data['close'], timeperiod=fast_ema_period)
+    data['slow_ema'] = talib.EMA(data['close'], timeperiod=slow_ema_period)
+    data['rsi'] = talib.RSI(data['close'], timeperiod=rsi_period)
+
+    # Buy signal: fast EMA is above slow EMA, and RSI is not overbought
+    if data['fast_ema'].iloc[-1] > data['slow_ema'].iloc[-1] and \
+       data['rsi'].iloc[-1] < rsi_overbought:
+        return 1 # Buy
+    # Sell signal: fast EMA is below slow EMA, and RSI is not oversold
+    elif data['fast_ema'].iloc[-1] < data['slow_ema'].iloc[-1] and \
+         data['rsi'].iloc[-1] > rsi_oversold:
+        return 0 # Sell/Close position
+    
+    return 0 # Hold or no action
+
+class Backtester:
+    def __init__(self, symbol, timeframe, start_date, end_date, initial_capital=10000.0, commission=0.0, spread=0.3):
+        self.symbol = symbol
+        self.timeframe = timeframe
+        self.start_date = start_date
+        self.end_date = end_date
+        self.data = None
+        self.initial_capital = initial_capital
+        self.capital = initial_capital
+        self.commission = commission
+        self.spread = spread
+        self.point = 0.0 # Initialize point
+        self.positions = 0
+        self.trades = []
+
+    def load_historical_data(self):
+        # Assuming mt5 is already initialized when this method is called.
+        if not mt5.symbol_select(self.symbol, True):
+            logging.error(f"Failed to select {self.symbol}, error code = {mt5.last_error()}")
+            return False
+        else:
+            logging.info(f"Successfully selected {self.symbol}.")
+            time.sleep(1) # Give MT5 time
+
+        symbol_info = mt5.symbol_info(self.symbol)
+        if symbol_info:
+            logging.info(f"Symbol Info for {self.symbol}: {symbol_info}")
+            self.point = symbol_info.point # Store the point value
+            time.sleep(1) # Give MT5 time
+        else:
+            logging.error(f"Failed to get symbol info for {self.symbol}, error code = {mt5.last_error()}")
+            time.sleep(1) # Give MT5 time
+
+        logging.info(f"Requesting historical data for symbol: {self.symbol}, timeframe: {self.timeframe}, from: {self.start_date}, to: {self.end_date}")
+        rates = mt5.copy_rates_range(self.symbol, self.timeframe, self.start_date, self.end_date)
+        logging.info(f"mt5.copy_rates_range error code: {mt5.last_error()}") # Explicit error check
+
+        if rates is None:
+            logging.error(f"Failed to get historical data for {self.symbol}, error code = {mt5.last_error()}")
+            return False
+
+        self.data = pd.DataFrame(rates)
+        self.data['time'] = pd.to_datetime(self.data['time'], unit='s')
+        self.data.set_index('time', inplace=True)
+        logging.info(f"Loaded {len(self.data)} bars for {self.symbol} from {self.start_date} to {self.end_date})")
+        return True
+
+    def run_strategy(self, strategy_function, fast_ema_period, slow_ema_period, rsi_period, rsi_overbought, rsi_oversold, min_period_needed):
+        if self.data is None:
+            logging.error("Historical data not loaded. Please call load_historical_data() first.")
+            return
+        
+        logging.info(f"Running indicator strategy for {self.symbol}...")
+        
+        # Initialize capital, positions, and trades for this backtest run
+        self.capital = self.initial_capital
+        self.positions = 0
+        self.trades = []
+
+        # We need enough data for the indicators to be calculated
+        start_index = min_period_needed
+
+        if start_index >= len(self.data):
+            logging.warning(f"Not enough historical data for indicator strategy (min_period_needed: {min_period_needed}).")
+            return
+
+        for i in range(start_index, len(self.data)):
+            current_time = self.data.index[i]
+            current_close = self.data['close'].iloc[i]
+
+            # Get signal from the strategy function
+            # Pass only data up to the current point for realistic backtesting
+            signal = strategy_function(self.data.iloc[:i+1].copy(), fast_ema_period, slow_ema_period, rsi_period, rsi_overbought, rsi_oversold)
+
+            # Simulate trades
+            if signal == 1 and self.positions == 0:  # Buy signal and no open positions
+                volume_to_trade = 0.01 # Example fixed volume for backtesting
+                self.positions = volume_to_trade # Representing volume as number of units
+
+                # Calculate buy price with spread
+                buy_price = current_close + (self.spread * self.point)
+                cost = volume_to_trade * buy_price * (1 + self.commission)
+
+                if self.capital >= cost: # Ensure enough capital
+                    self.capital -= cost
+                    self.trades.append({'time': current_time, 'type': 'BUY', 'price': buy_price, 'volume': volume_to_trade, 'capital': self.capital})
+                    logging.info(f"BUY at {buy_price:.5f} (close: {current_close:.5f}, spread: {self.spread} pips) on {current_time}. Capital: {self.capital:.2f}")
+                else:
+                    logging.warning(f"Insufficient capital to BUY at {buy_price:.5f} on {current_time}. Capital: {self.capital:.2f}")
+                    self.positions = 0 # No position opened
+
+            elif signal == 0 and self.positions > 0: # Sell signal or close position
+                # Calculate sell price with spread
+                sell_price = current_close - (self.spread * self.point)
+                proceeds = self.positions * sell_price * (1 - self.commission)
+                self.capital += proceeds
+                self.trades.append({'time': current_time, 'type': 'SELL', 'price': sell_price, 'volume': self.positions, 'capital': self.capital})
+                logging.info(f"SELL (close) at {sell_price:.5f} (close: {current_close:.5f}, spread: {self.spread} pips) on {current_time}. Capital: {self.capital:.2f}")
+                self.positions = 0
+
+        # If there's an open position at the end, close it
+        if self.positions > 0:
+            final_close = self.data['close'].iloc[-1]
+            final_sell_price = final_close - (self.spread * self.point)
+            self.capital += self.positions * final_sell_price * (1 - self.commission)
+            self.trades.append({'time': self.data.index[-1], 'type': 'CLOSE', 'price': final_sell_price, 'volume': self.positions, 'capital': self.capital})
+            self.positions = 0
+            logging.info(f"Closing open position at {final_sell_price:.5f} on {self.data.index[-1]}. Final Capital: {self.capital:.2f}")
+
+        logging.info(f"\nBacktesting finished for {self.symbol}. Final Capital: {self.capital:.2f}")
+        return pd.DataFrame(self.trades)
+
+    def analyze_results(self, trade_log):
+        if trade_log.empty:
+            logging.info("\nNo trades to analyze.")
+            return {}
+
+        net_profit = self.capital - self.initial_capital
+
+        trade_profits = []
+        for i in range(1, len(trade_log)):
+            if trade_log['type'].iloc[i] == 'SELL' or trade_log['type'].iloc[i] == 'CLOSE':
+                if i > 0 and trade_log['type'].iloc[i-1] == 'BUY':
+                    buy_trade = trade_log.iloc[i-1]
+                    sell_trade = trade_log.iloc[i]
+                    profit = (sell_trade['price'] * sell_trade['volume'] * (1 - self.commission)) - \
+                             (buy_trade['price'] * buy_trade['volume'] * (1 + self.commission))
+                    trade_profits.append(profit)
+
+        if not trade_profits:
+            return {'net_profit': net_profit, 'profit_factor': 0, 'win_rate': 0, 'max_drawdown': 0}
+
+        total_trades = len(trade_profits)
+        winning_trades = sum(1 for p in trade_profits if p > 0)
+        losing_trades = sum(1 for p in trade_profits if p < 0)
+        gross_profit = sum(p for p in trade_profits if p > 0)
+        gross_loss = sum(p for p in trade_profits if p < 0)
+
+        win_rate = (winning_trades / total_trades) * 100 if total_trades > 0 else 0
+        profit_factor = abs(gross_profit / gross_loss) if gross_loss != 0 else float('inf')
+
+        max_drawdown = 0.0
+        peak = self.initial_capital
+        for trade_idx in range(len(trade_log)):
+            current_equity = trade_log['capital'].iloc[trade_idx]
+            if current_equity > peak:
+                peak = current_equity
+            drawdown = (peak - current_equity) / peak
+            if drawdown > max_drawdown: # Keep as raw decimal for now, convert to % for display
+                max_drawdown = drawdown
+
+        return {
+            'net_profit': net_profit,
+            'total_trades': total_trades,
+            'winning_trades': winning_trades,
+            'losing_trades': losing_trades,
+            'win_rate': win_rate,
+            'gross_profit': gross_profit,
+            'gross_loss': gross_loss,
+            'profit_factor': profit_factor,
+            'max_drawdown': max_drawdown * 100  # Convert to percentage for consistency
+        }
+
+    def optimize_parameters(self, fast_ema_range, slow_ema_range, rsi_period_range, rsi_overbought_range, rsi_oversold_range):
+        best_profit = -float('inf')
+        best_params = {}
+        optimization_results = []
+
+        original_data = self.data.copy() # Keep original data for multiple backtests
+
+        logging.info("\n--- Running Indicator-Based Strategy Optimization ---")
+        for fast_ema_p in fast_ema_range:
+            for slow_ema_p in slow_ema_range:
+                if fast_ema_p >= slow_ema_p: # Skip invalid combinations
+                    continue
+                for rsi_p in rsi_period_range:
+                    for rsi_ob in rsi_overbought_range:
+                        for rsi_os in rsi_oversold_range:
+                            if rsi_os >= rsi_ob: # Skip invalid combinations
+                                continue
+                            
+                            logging.info(f"Testing Fast EMA: {fast_ema_p}, Slow EMA: {slow_ema_p}, RSI Period: {rsi_p}, Overbought: {rsi_ob}, Oversold: {rsi_os}...")
+
+                            # Reset backtester state for each run
+                            self.capital = self.initial_capital
+                            self.positions = 0
+                            self.trades = []
+                            self.data = original_data.copy() # Use a fresh copy of data
+
+                            min_period_needed = max(fast_ema_p, slow_ema_p, rsi_p)
+                            if min_period_needed >= len(self.data):
+                                logging.warning(f"Skipping due to insufficient data for current parameters. Min period needed: {min_period_needed}, Data length: {len(self.data)}")
+                                continue
+                            
+                            trade_log = self.run_strategy(indicator_strategy, fast_ema_p, slow_ema_p, rsi_p, rsi_ob, rsi_os, min_period_needed)
+                            results = self.analyze_results(trade_log)
+
+                            if results and results['net_profit'] > best_profit:
+                                best_profit = results['net_profit']
+                                best_params = {
+                                    'fast_ema': fast_ema_p,
+                                    'slow_ema': slow_ema_p,
+                                    'rsi_period': rsi_p,
+                                    'rsi_overbought': rsi_ob,
+                                    'rsi_oversold': rsi_os
+                                }
+
+                            optimization_results.append({
+                                'fast_ema': fast_ema_p,
+                                'slow_ema': slow_ema_p,
+                                'rsi_period': rsi_p,
+                                'rsi_overbought': rsi_ob,
+                                'rsi_oversold': rsi_os,
+                                'net_profit': results['net_profit'] if results else 0,
+                                'profit_factor': results['profit_factor'] if results else 0,
+                                'win_rate': results['win_rate'] if results else 0,
+                                'max_drawdown': results['max_drawdown'] if results else 0
+                            })
+        logging.info("\n--- Indicator-Based Strategy Optimization Complete ---")
+        if best_params:
+            logging.info(f"Best Parameters: Fast EMA={best_params['fast_ema']}, Slow EMA={best_params['slow_ema']}, RSI Period={best_params['rsi_period']}, Overbought={best_params['rsi_overbought']}, Oversold={best_params['rsi_oversold']}")
+            logging.info(f"Highest Net Profit: {best_profit:.2f}")
+        else:
+            logging.info("No profitable parameters found.")
+
+        return pd.DataFrame(optimization_results)
+
+
+def run_indicator_optimization(symbol, timeframe, start_dt, end_dt, ranges=None):
+    if ranges is None:
+        ranges = {
+            "fast_ema_periods": range(10, 30, 5),
+            "slow_ema_periods": range(30, 80, 10),
+            "rsi_periods": range(10, 20, 2),
+            "rsi_overbought_levels": range(70, 85, 5),
+            "rsi_oversold_levels": range(15, 30, 5)
+            # "fast_ema_periods": range(10, 20, 5),
+            # "slow_ema_periods": range(40, 50, 10),
+            # "rsi_periods": range(10, 12, 2),
+            # "rsi_overbought_levels": range(65, 70, 5),
+            # "rsi_oversold_levels": range(15, 20, 5)
+        }
+
+    backtester = Backtester(symbol, timeframe, start_dt, end_dt)
+    if not backtester.load_historical_data():
+        logging.error("Backtesting failed: could not load historical data.")
+        return None
+
+    results_df = backtester.optimize_parameters(
+        ranges["fast_ema_periods"],
+        ranges["slow_ema_periods"],
+        ranges["rsi_periods"],
+        ranges["rsi_overbought_levels"],
+        ranges["rsi_oversold_levels"]
+    )
+
+    if results_df.empty:
+        logging.warning("Optimization produced no results.")
+        return None
+
+    best_row = results_df.sort_values(by=["net_profit", "win_rate"], ascending=[False, False]).iloc[0]
+    best_params = {
+        "fast_ema": int(best_row["fast_ema"]),
+        "slow_ema": int(best_row["slow_ema"]),
+        "rsi_period": int(best_row["rsi_period"]),
+        "rsi_overbought": float(best_row["rsi_overbought"]),
+        "rsi_oversold": float(best_row["rsi_oversold"])
+    }
+    best_metrics = {
+        "net_profit": float(best_row["net_profit"]),
+        "profit_factor": float(best_row["profit_factor"]),
+        "win_rate": float(best_row["win_rate"]),
+        "max_drawdown": float(best_row["max_drawdown"])
+    }
+
+    payload = {
+        "symbol": symbol,
+        "timeframe": timeframe,
+        "start_dt": start_dt.isoformat(),
+        "end_dt": end_dt.isoformat(),
+        "generated_at": datetime.now().isoformat(),
+        "best_params": best_params,
+        "best_metrics": best_metrics
+    }
+
+    try:
+        save_best_params(payload)
+        logging.info("Saved best parameters to MySQL.")
+    except Exception as exc:
+        logging.error(f"Failed to save best parameters to MySQL: {exc}")
+
+    return payload
+
+
+if __name__ == "__main__":
+    while True:
+        
+        if not mt5.initialize():
+            logging.error(f"MetaTrader5 initialization failed, error code = {mt5.last_error()}")
+        else:
+            logging.info("MetaTrader5 connection established successfully!")
+            # symbol_to_test = "XAUUSDc"
+            symbol_to_test = "BTCUSDm"
+            timeframe_to_test = mt5.TIMEFRAME_M1
+            end_dt = datetime.now()
+            start_dt = end_dt - pd.Timedelta(days=1) # Use 60 days of historical data for backtesting
+
+            result = run_indicator_optimization(symbol_to_test, timeframe_to_test, start_dt, end_dt)
+
+            count = 60
+            while count > 0:
+                print(f"waiting for {count} minutes...")
+                count = count - 1
+                time.sleep(60)
+
+            # backtester = Backtester(symbol_to_test, timeframe_to_test, start_dt, end_dt)
+
+            # logging.info(f"DEBUG: Timeframe value before loading data: {timeframe_to_test}")
+
+            # if backtester.load_historical_data():
+            #     # Define ranges for indicator-based strategy parameter optimization
+            #     fast_ema_periods = range(10, 30, 5)  # e.g., 10, 15, 20, 25
+            #     slow_ema_periods = range(30, 80, 10) # e.g., 30, 40, 50, 60, 70
+            #     rsi_periods = range(10, 20, 2)       # e.g., 10, 12, 14, 16, 18
+            #     rsi_overbought_levels = range(70, 85, 5) # e.g., 70, 75, 80
+            #     rsi_oversold_levels = range(15, 30, 5) # e.g., 15, 20, 25
+
+            #     optimization_results_df = backtester.optimize_parameters(
+            #         fast_ema_periods, slow_ema_periods, rsi_periods, rsi_overbought_levels, rsi_oversold_levels
+            #     )
+
+            #     logging.info("\nIndicator-Based Strategy Optimization Results Summary (Highest Profit):")
+            #     # Filter for profitable strategies and sort by net_profit, then win_rate
+            #     profitable_results = optimization_results_df[optimization_results_df['net_profit'] > 0]
+            #     if not profitable_results.empty:
+            #         best_strategy = profitable_results.sort_values(by=['net_profit', 'win_rate'], ascending=[False, False]).iloc[0]
+            #         logging.info(best_strategy)
+            #     else:
+            #         logging.info("No profitable strategies found.")
+
+            #     logging.info("\nBacktesting framework initialized and indicator strategy optimization run.")
+
+            mt5.shutdown()
+            logging.info("MetaTrader5 connection shut down.")
