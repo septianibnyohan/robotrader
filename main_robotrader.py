@@ -32,25 +32,28 @@ def indicator_strategy(data, fast_ema_period, slow_ema_period, rsi_period, rsi_o
 
     print(f"fast_ema -1: {data['fast_ema'].iloc[-1]}")
     print(f"slow_ema -1: {data['slow_ema'].iloc[-1]}")
+    print(f"fast_ema -2: {data['fast_ema'].iloc[-2]}")
+    print(f"slow_ema -2: {data['slow_ema'].iloc[-2]}")
     print(f"rsi : {data['rsi'].iloc[-1]}")
-    print(data['fast_ema'].iloc[-1] > data['slow_ema'].iloc[-1])
-    
+    print(f"fast_ema -1 > slow_ema -1: {data['fast_ema'].iloc[-1] > data['slow_ema'].iloc[-1]}")
+    print(f"fast_ema -2 <= slow_ema -2: {data['fast_ema'].iloc[-2] <= data['slow_ema'].iloc[-2]}")
 
     # Buy signal: fast EMA is above slow EMA, and RSI is not overbought
     if data['fast_ema'].iloc[-1] > data['slow_ema'].iloc[-1] and \
+       data['fast_ema'].iloc[-2] <= data['slow_ema'].iloc[-2] and \
        data['rsi'].iloc[-1] < rsi_overbought:
         return 1 # Buy
     # Sell signal: fast EMA is below slow EMA, and RSI is not oversold
     elif data['fast_ema'].iloc[-1] < data['slow_ema'].iloc[-1] and \
          data['rsi'].iloc[-1] > rsi_oversold:
-        return 0 # Sell/Close position
+        return -1 # Sell/Close position
     
     return 0 # Hold or no action
 
 
-def load_best_params(symbol):
+def load_best_params(symbol, timeframe):
     try:
-        return load_latest_params(symbol, timeframe=mt5.TIMEFRAME_M1)
+        return load_latest_params(symbol, timeframe=timeframe)
     except Exception as exc:
         logger.error(f"[{symbol}] Failed to load best params from MySQL: {exc}")
         return None
@@ -83,15 +86,28 @@ def main(trade_action_sleep_duration=900): # Default sleep duration after a trad
         return
 
     # symbols_to_trade = ["XAUUSDc", "BTCUSDc"] # Define multiple symbols
-    # symbols_to_trade = ["XAUUSDc"] # Define multiple symbols
-    symbols_to_trade = ["BTCUSDm"]
+    symbols_to_trade = ["XAUUSDc"] # Define multiple symbols
+    # symbols_to_trade = ["BTCUSDm"]
 
     # Define symbol-specific settings for volume, SL, TP
     symbol_settings = {
         "XAUUSDc": {"volume": 0.01, "sl_value": 2.4, "tp_value": 2.5, "is_percentage": False},
         # "BTCUSDc": {"volume": 0.01, "sl_value": 0.0004, "tp_value": 0.0008, "is_percentage": True} # Example: 0.1% SL, 0.2% TP
         "BTCUSDc": {"volume": 0.01, "sl_value": 480, "tp_value": 500, "is_percentage": False},
-        "BTCUSDm": {"volume": 0.01, "sl_value": 24, "tp_value": 25, "is_percentage": False}
+        "BTCUSDm": {"volume": 0.01, "sl_value": 40, "tp_value": 55, "is_percentage": False}
+    }
+
+    symbol_timeframes = {
+        "BTCUSDm": mt5.TIMEFRAME_M5
+    }
+
+    trade_action_sleep_by_symbol = {
+        "BTCUSDm": 60 * 16 * 5,
+        "XAUUSDc": 60 * 3
+    }
+
+    buy_sleep_by_symbol = {
+        "BTCUSDm": 180 * 5
     }
 
 
@@ -105,34 +121,22 @@ def main(trade_action_sleep_duration=900): # Default sleep duration after a trad
     except Exception as exc:
         logger.error(f"Failed to load backtest date from MySQL: {exc}")
         last_backtest_date = None
-    best_params_cache = {symbol: load_best_params(symbol) for symbol in symbols_to_trade}
+    best_params_cache = {
+        symbol: load_best_params(symbol, symbol_timeframes.get(symbol, mt5.TIMEFRAME_M1))
+        for symbol in symbols_to_trade
+    }
 
     # Trading loop
     while True: # Run continuously for paper trading
-        time.sleep(5) # Check every 5 seconds
-
-        # today = datetime.now().date()
-        # if last_backtest_date != today:
-        #     logger.info(f"Running daily backtest for {today}...")
-        #     for symbol in symbols_to_trade:
-        #         best_params_cache[symbol] = run_daily_backtest(symbol, mt5.TIMEFRAME_M1) or load_best_params(symbol)
-        #     last_backtest_date = today
-        #     try:
-        #         save_last_backtest_date(last_backtest_date)
-        #     except Exception as exc:
-        #         logger.error(f"Failed to save backtest date to MySQL: {exc}")
+        check_sleep_duration = 5 * 5 if any(s.upper() == "BTCUSDM" for s in symbols_to_trade) else 5
+        time.sleep(check_sleep_duration) # Check every 5 seconds
 
         for symbol in symbols_to_trade:
-                best_params_cache[symbol] = load_best_params(symbol)
+                best_params_cache[symbol] = load_best_params(symbol, symbol_timeframes.get(symbol, mt5.TIMEFRAME_M1))
 
         for symbol in symbols_to_trade:
             # Define parameters for the indicator strategy from daily backtest
             symbol_params = best_params_cache.get(symbol) or DEFAULT_PARAMS
-
-            # net_profit = symbol_params.get("net_profit")
-            # if net_profit is not None and net_profit < 0:
-            #     logger.info(f"[{symbol}] Skipping trading because net_profit < 0 from backtest: {net_profit}")
-            #     continue
             
             fast_ema_period = symbol_params["fast_ema"]
             slow_ema_period = symbol_params["slow_ema"]
@@ -154,7 +158,8 @@ def main(trade_action_sleep_duration=900): # Default sleep duration after a trad
             for i in range(max_loop_data_retries):
                 # Use a lookback period sufficient for all indicators (e.g., max of fast_ema, slow_ema, rsi_period)
                 min_period_needed = max(fast_ema_period, slow_ema_period, rsi_period)
-                rates = mt5.copy_rates_from_pos(symbol, mt5.TIMEFRAME_M1, 0, min_period_needed + 5)
+                timeframe = symbol_timeframes.get(symbol, mt5.TIMEFRAME_M1)
+                rates = mt5.copy_rates_from_pos(symbol, timeframe, 0, min_period_needed + 5)
                 if rates is not None:
                     logger.info(f"[{symbol}] Historical data retrieved successfully in trading loop.")
                     break
@@ -192,19 +197,27 @@ def main(trade_action_sleep_duration=900): # Default sleep duration after a trad
             print(f"current_order_state: {current_order_state}")
 
             # Custom Stop Loss / Take Profit check
+            per_symbol_trade_sleep = trade_action_sleep_by_symbol.get(symbol, trade_action_sleep_duration)
+            per_symbol_buy_sleep = buy_sleep_by_symbol.get(symbol, 180)
+
             if current_order_state["is_order"]:
                 logger.info(f"[{symbol}] current last: {current_last}, sl: {current_order_state['sl']:.4f}, tp: {current_order_state['tp']:.4f}")
                 if current_last <= current_order_state["sl"]:
                     current_order_state["is_order"] = False
-                    logger.info(f"[{symbol}] STOP LOSS triggered. Sleeping {trade_action_sleep_duration} seconds.")
-                    time.sleep(trade_action_sleep_duration)
+                    logger.info(f"[{symbol}] STOP LOSS triggered. Sleeping {per_symbol_trade_sleep} seconds.")
+                    time.sleep(per_symbol_trade_sleep)
                     continue
                 
                 if current_last >= current_order_state["tp"]:
                     current_order_state["is_order"] = False
-                    logger.info(f"[{symbol}] TAKE PROFIT triggered. Sleeping {trade_action_sleep_duration} seconds.")
-                    time.sleep(trade_action_sleep_duration)
+                    logger.info(f"[{symbol}] TAKE PROFIT triggered. Sleeping {per_symbol_trade_sleep} seconds.")
+                    time.sleep(per_symbol_trade_sleep)
                     continue
+
+            # net_profit = symbol_params.get("net_profit")
+            # if net_profit is not None and net_profit < 0:
+            #     logger.info(f"[{symbol}] Skipping trading because net_profit < 0 from backtest: {net_profit}")
+            #     continue
 
             # --- Get Signal from Indicator Strategy ---
             signal = None
@@ -257,17 +270,18 @@ def main(trade_action_sleep_duration=900): # Default sleep duration after a trad
                         logger.info(f"[{symbol}] current last: {current_last}, sl: {current_order_state['sl']:.4f}, tp: {current_order_state['tp']:.4f}")
                         if current_last <= current_order_state["sl"]:
                             current_order_state["is_order"] = False
-                            logger.info(f"[{symbol}] STOP LOSS triggered. Sleeping {trade_action_sleep_duration} seconds.")
-                            time.sleep(trade_action_sleep_duration)
+                            logger.info(f"[{symbol}] STOP LOSS triggered. Sleeping {per_symbol_trade_sleep} seconds.")
+                            time.sleep(per_symbol_trade_sleep)
                             continue
                         
                         if current_last >= current_order_state["tp"]:
                             current_order_state["is_order"] = False
-                            logger.info(f"[{symbol}] TAKE PROFIT triggered. Sleeping {trade_action_sleep_duration} seconds.")
-                            time.sleep(trade_action_sleep_duration)
+                            logger.info(f"[{symbol}] TAKE PROFIT triggered. Sleeping {per_symbol_trade_sleep} seconds.")
+                            time.sleep(per_symbol_trade_sleep)
                             continue
                     else:
                         result = send_market_order(symbol, settings["volume"], mt5.ORDER_TYPE_BUY, current_ask, sl=sl_price, tp=tp_price)
+                        print("f send market order -> current_ask: {current_ask}, sl_price: {sl_price}, tp_price: {tp_price}")
                         if result.retcode == mt5.TRADE_RETCODE_DONE:
                             logger.info(f"[{symbol}] BUY order placed successfully! Ticket: {result.order}")
                             current_order_state["is_order"] = True
@@ -276,9 +290,9 @@ def main(trade_action_sleep_duration=900): # Default sleep duration after a trad
                         else:
                             logger.error(f"[{symbol}] Failed to place BUY order: {result.comment}, Retcode: {result.retcode}")
 
-                        logger.info(f"[{symbol}] Sleep 180 seconds after buy position.")
-                        time.sleep(180)
-                elif signal == 0 and open_positions: # Sell signal (close existing BUY positions)
+                        logger.info(f"[{symbol}] Sleep {per_symbol_buy_sleep} seconds after buy position.")
+                        time.sleep(per_symbol_buy_sleep)
+                elif signal == -1 and open_positions: # Sell signal (close existing BUY positions)
                     logger.info(f"[{symbol}] Indicator Strategy predicts DOWN/SAME. SELL signal detected (closing existing position)")
                     for pos in open_positions:
                         if pos.type == mt5.ORDER_TYPE_BUY: # Only close BUY positions
@@ -288,8 +302,8 @@ def main(trade_action_sleep_duration=900): # Default sleep duration after a trad
                             else:
                                 logger.error(f"[{symbol}] Failed to close BUY position: {result.comment}, Retcode: {result.retcode}")
                             current_order_state["is_order"] = False
-                            logger.info(f"[{symbol}] Sleep {trade_action_sleep_duration} seconds after closing position.")
-                            time.sleep(trade_action_sleep_duration) # Pause after closing a position
+                            logger.info(f"[{symbol}] Sleep {per_symbol_trade_sleep} seconds after closing position.")
+                            time.sleep(per_symbol_trade_sleep) # Pause after closing a position
                 else:
                     logger.info(f"[{symbol}] No trading action taken based on ML prediction.")
             except Exception as e:

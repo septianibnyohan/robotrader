@@ -266,6 +266,9 @@ class Backtester:
 
 
 def run_indicator_optimization(symbol, timeframe, start_dt, end_dt, ranges=None):
+    if symbol.upper().startswith("BTCUSDm"):
+        timeframe = mt5.TIMEFRAME_M5
+
     if ranges is None:
         ranges = {
             "fast_ema_periods": range(10, 30, 5),
@@ -338,15 +341,15 @@ if __name__ == "__main__":
             logging.error(f"MetaTrader5 initialization failed, error code = {mt5.last_error()}")
         else:
             logging.info("MetaTrader5 connection established successfully!")
-            # symbol_to_test = "XAUUSDc"
-            symbol_to_test = "BTCUSDm"
+            symbol_to_test = "XAUUSDc"
+            # symbol_to_test = "BTCUSDm"
             timeframe_to_test = mt5.TIMEFRAME_M1
             end_dt = datetime.now()
-            start_dt = end_dt - pd.Timedelta(days=1) # Use 60 days of historical data for backtesting
+            start_dt = end_dt - pd.Timedelta(days=5 if symbol_to_test.upper() == "BTCUSDM" else 1)
 
             result = run_indicator_optimization(symbol_to_test, timeframe_to_test, start_dt, end_dt)
 
-            count = 60
+            count = 60 * 5 if symbol_to_test.upper() == "BTCUSDM" else 60
             while count > 0:
                 print(f"waiting for {count} minutes...")
                 count = count - 1
