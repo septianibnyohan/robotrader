@@ -7,7 +7,13 @@ import pandas as pd
 import talib # Import TA-Lib
 from datetime import datetime
 from backtesting_framework import run_indicator_optimization
-from mysql_params import load_latest_params, load_last_backtest_date, save_last_backtest_date
+from mysql_params import (
+    load_latest_params,
+    load_last_backtest_date,
+    save_last_backtest_date,
+    seed_symbol_settings,
+    load_symbol_settings,
+)
 
 # Setup logging
 logger = setup_logging()
@@ -39,9 +45,9 @@ def indicator_strategy(data, fast_ema_period, slow_ema_period, rsi_period, rsi_o
     print(f"fast_ema -2 <= slow_ema -2: {data['fast_ema'].iloc[-2] <= data['slow_ema'].iloc[-2]}")
 
     # Buy signal: fast EMA is above slow EMA, and RSI is not overbought
-    if data['fast_ema'].iloc[-1] > data['slow_ema'].iloc[-1] and \
-       data['fast_ema'].iloc[-2] <= data['slow_ema'].iloc[-2] and \
-       data['rsi'].iloc[-1] < rsi_overbought:
+    #=data['fast_ema'].iloc[-2] <= data['slow_ema'].iloc[-2] and \
+    # if data['fast_ema'].iloc[-1] > data['slow_ema'].iloc[-1] and data['rsi'].iloc[-1] < rsi_overbought:
+    if data['fast_ema'].iloc[-1] > data['slow_ema'].iloc[-1] and data['fast_ema'].iloc[-2] <= data['slow_ema'].iloc[-2] and data['rsi'].iloc[-1] < rsi_overbought:
         return 1 # Buy
     # Sell signal: fast EMA is below slow EMA, and RSI is not oversold
     elif data['fast_ema'].iloc[-1] < data['slow_ema'].iloc[-1] and \
@@ -89,25 +95,30 @@ def main(trade_action_sleep_duration=900): # Default sleep duration after a trad
     symbols_to_trade = ["XAUUSDc"] # Define multiple symbols
     # symbols_to_trade = ["BTCUSDm"]
 
-    # Define symbol-specific settings for volume, SL, TP
-    symbol_settings = {
-        "XAUUSDc": {"volume": 0.01, "sl_value": 2.4, "tp_value": 2.5, "is_percentage": False},
+    default_symbol_settings = {
+        "XAUUSDc": {"volume": 0.01, "sl_value": 2.4, "tp_value": 3, "is_percentage": False},
         # "BTCUSDc": {"volume": 0.01, "sl_value": 0.0004, "tp_value": 0.0008, "is_percentage": True} # Example: 0.1% SL, 0.2% TP
         "BTCUSDc": {"volume": 0.01, "sl_value": 480, "tp_value": 500, "is_percentage": False},
         "BTCUSDm": {"volume": 0.01, "sl_value": 40, "tp_value": 55, "is_percentage": False}
     }
+    try:
+        seed_symbol_settings(default_symbol_settings)
+        symbol_settings = load_symbol_settings(symbols_to_trade) or {}
+    except Exception as exc:
+        logger.error(f"Failed to load symbol settings from MySQL: {exc}")
+        symbol_settings = {}
 
     symbol_timeframes = {
         "BTCUSDm": mt5.TIMEFRAME_M5
     }
 
     trade_action_sleep_by_symbol = {
-        "BTCUSDm": 60 * 16 * 5,
-        "XAUUSDc": 60 * 3
+        "BTCUSDm": 60 * 16 * 5, # 16 minutes * timeframe 5
+        "XAUUSDc": 60 * 1 * 1 # 3 minutes * timeframe 1
     }
 
     buy_sleep_by_symbol = {
-        "BTCUSDm": 180 * 5
+        "BTCUSDm": 60 * 3 * 5
     }
 
 

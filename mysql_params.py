@@ -66,6 +66,19 @@ def _init_db():
                 )
                 """
             )
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS symbol_settings (
+                    symbol VARCHAR(32) PRIMARY KEY,
+                    volume DOUBLE NOT NULL,
+                    sl_value DOUBLE NOT NULL,
+                    tp_value DOUBLE NOT NULL,
+                    is_percentage TINYINT(1) NOT NULL,
+                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                        ON UPDATE CURRENT_TIMESTAMP
+                )
+                """
+            )
 
 
 def save_best_params(payload):
@@ -179,3 +192,59 @@ def save_last_backtest_date(last_backtest_date, key_name="global"):
                 """,
                 (key_name, last_backtest_date)
             )
+
+
+def seed_symbol_settings(default_settings):
+    _init_db()
+    if not default_settings:
+        return
+    with _connect(DB_NAME) as conn:
+        with conn.cursor() as cursor:
+            for symbol, settings in default_settings.items():
+                cursor.execute(
+                    """
+                    INSERT IGNORE INTO symbol_settings
+                        (symbol, volume, sl_value, tp_value, is_percentage)
+                    VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    (
+                        symbol,
+                        settings["volume"],
+                        settings["sl_value"],
+                        settings["tp_value"],
+                        int(bool(settings["is_percentage"]))
+                    )
+                )
+
+
+def load_symbol_settings(symbols=None):
+    _init_db()
+    with _connect(DB_NAME) as conn:
+        with conn.cursor() as cursor:
+            if symbols:
+                placeholders = ", ".join(["%s"] * len(symbols))
+                cursor.execute(
+                    f"""
+                    SELECT symbol, volume, sl_value, tp_value, is_percentage
+                    FROM symbol_settings
+                    WHERE symbol IN ({placeholders})
+                    """,
+                    tuple(symbols)
+                )
+            else:
+                cursor.execute(
+                    """
+                    SELECT symbol, volume, sl_value, tp_value, is_percentage
+                    FROM symbol_settings
+                    """
+                )
+            rows = cursor.fetchall()
+            return {
+                row[0]: {
+                    "volume": float(row[1]),
+                    "sl_value": float(row[2]),
+                    "tp_value": float(row[3]),
+                    "is_percentage": bool(row[4])
+                }
+                for row in rows
+            }
