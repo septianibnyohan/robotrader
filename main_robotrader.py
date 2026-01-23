@@ -29,8 +29,13 @@ DEFAULT_PARAMS = {
     "rsi_oversold": 20
 }
 
+last_ema = False
+current_ema = False
+
 # Define the indicator-based strategy function
 def indicator_strategy(data, fast_ema_period, slow_ema_period, rsi_period, rsi_overbought, rsi_oversold):
+    global last_ema, current_ema
+
     if len(data) < max(fast_ema_period, slow_ema_period, rsi_period):
         return 0 # No signal if not enough data
 
@@ -49,13 +54,27 @@ def indicator_strategy(data, fast_ema_period, slow_ema_period, rsi_period, rsi_o
     # Buy signal: fast EMA is above slow EMA, and RSI is not overbought
     #=data['fast_ema'].iloc[-2] <= data['slow_ema'].iloc[-2] and \
     # if data['fast_ema'].iloc[-1] > data['slow_ema'].iloc[-1] and data['rsi'].iloc[-1] < rsi_overbought:
+
+    current_ema = data['fast_ema'].iloc[-1] > data['slow_ema'].iloc[-1]
+    print(f"last_ema: {last_ema}, current_ema: {current_ema}")
+    if last_ema and current_ema:
+        last_ema = data['fast_ema'].iloc[-2] <= data['slow_ema'].iloc[-2]
+        current_ema = data['fast_ema'].iloc[-1] > data['slow_ema'].iloc[-1]
+        return 1
+
     if data['fast_ema'].iloc[-1] > data['slow_ema'].iloc[-1] and data['fast_ema'].iloc[-2] <= data['slow_ema'].iloc[-2] and data['rsi'].iloc[-1] < rsi_overbought:
+        last_ema = data['fast_ema'].iloc[-2] <= data['slow_ema'].iloc[-2]
+        current_ema = data['fast_ema'].iloc[-1] > data['slow_ema'].iloc[-1]
         return 1 # Buy
     # Sell signal: fast EMA is below slow EMA, and RSI is not oversold
     elif data['fast_ema'].iloc[-1] < data['slow_ema'].iloc[-1] and \
          data['rsi'].iloc[-1] > rsi_oversold:
+        last_ema = data['fast_ema'].iloc[-2] <= data['slow_ema'].iloc[-2]
+        current_ema = data['fast_ema'].iloc[-1] > data['slow_ema'].iloc[-1]
         return -1 # Sell/Close position
     
+    last_ema = data['fast_ema'].iloc[-2] <= data['slow_ema'].iloc[-2]
+    current_ema = data['fast_ema'].iloc[-1] > data['slow_ema'].iloc[-1]
     return 0 # Hold or no action
 
 

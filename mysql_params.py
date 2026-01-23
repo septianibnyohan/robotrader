@@ -40,7 +40,8 @@ def _init_db():
                     total_trades INT NOT NULL DEFAULT 0,
                     profit_factor DOUBLE NOT NULL,
                     win_rate DOUBLE NOT NULL,
-                    max_drawdown DOUBLE NOT NULL
+                    max_drawdown DOUBLE NOT NULL,
+                    backtest_duration_seconds DOUBLE NOT NULL DEFAULT 0
                 )
                 """
             )
@@ -73,6 +74,21 @@ def _init_db():
             if not total_trades_exists:
                 cursor.execute(
                     "ALTER TABLE best_params ADD COLUMN total_trades INT NOT NULL DEFAULT 0"
+                )
+            cursor.execute(
+                """
+                SELECT COUNT(*)
+                FROM information_schema.columns
+                WHERE table_schema = %s
+                  AND table_name = 'best_params'
+                  AND column_name = 'backtest_duration_seconds'
+                """,
+                (DB_NAME,)
+            )
+            duration_exists = cursor.fetchone()[0] > 0
+            if not duration_exists:
+                cursor.execute(
+                    "ALTER TABLE best_params ADD COLUMN backtest_duration_seconds DOUBLE NOT NULL DEFAULT 0"
                 )
             cursor.execute(
                 """
@@ -133,8 +149,9 @@ def save_best_params(payload):
                     total_trades,
                     profit_factor,
                     win_rate,
-                    max_drawdown
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    max_drawdown,
+                    backtest_duration_seconds
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     payload["symbol"],
@@ -151,7 +168,8 @@ def save_best_params(payload):
                     payload["best_metrics"].get("total_trades", 0),
                     payload["best_metrics"]["profit_factor"],
                     payload["best_metrics"]["win_rate"],
-                    payload["best_metrics"]["max_drawdown"]
+                    payload["best_metrics"]["max_drawdown"],
+                    payload["best_metrics"].get("backtest_duration_seconds", 0)
                 )
             )
 
@@ -283,6 +301,30 @@ def load_symbol_settings(symbols=None):
                 }
                 for row in rows
             }
+
+
+def save_symbol_settings(symbol, settings):
+    _init_db()
+    with _connect(DB_NAME) as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO symbol_settings (symbol, volume, sl_value, tp_value, is_percentage)
+                VALUES (%s, %s, %s, %s, %s)
+                ON DUPLICATE KEY UPDATE
+                    volume = VALUES(volume),
+                    sl_value = VALUES(sl_value),
+                    tp_value = VALUES(tp_value),
+                    is_percentage = VALUES(is_percentage)
+                """,
+                (
+                    symbol,
+                    settings["volume"],
+                    settings["sl_value"],
+                    settings["tp_value"],
+                    int(bool(settings["is_percentage"]))
+                )
+            )
 
 
 def load_risk_state(key_name):

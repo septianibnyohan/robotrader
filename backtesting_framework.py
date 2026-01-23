@@ -4,7 +4,8 @@ from datetime import datetime
 import talib # Import TA-Lib
 import time
 import logging
-from mysql_params import save_best_params, load_symbol_settings
+import os
+from mysql_params import save_best_params, load_symbol_settings, save_symbol_settings
 
 # Configure logging
 logging.basicConfig(
@@ -15,6 +16,32 @@ logging.basicConfig(
         logging.StreamHandler()
     ]
 )
+
+
+def _ensure_backtest_file_handler():
+    log_path = os.path.abspath("backtesting_log.log")
+    logger = logging.getLogger()
+    for handler in logger.handlers:
+        if isinstance(handler, logging.FileHandler) and os.path.abspath(handler.baseFilename) == log_path:
+            return
+    file_handler = logging.FileHandler("backtesting_log.log")
+    file_handler.setLevel(logging.INFO)
+    file_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
+    logger.addHandler(file_handler)
+
+
+def _cleanup_backtest_log():
+    log_path = os.path.abspath("backtesting_log.log")
+    logger = logging.getLogger()
+    for handler in list(logger.handlers):
+        if isinstance(handler, logging.FileHandler) and os.path.abspath(handler.baseFilename) == log_path:
+            handler.close()
+            logger.removeHandler(handler)
+    if os.path.exists(log_path):
+        try:
+            os.remove(log_path)
+        except OSError as exc:
+            logging.error(f"Failed to delete backtesting log: {exc}")
 
 # Define the indicator-based strategy function outside the class
 def indicator_strategy(data, fast_ema_period, slow_ema_period, rsi_period, rsi_overbought, rsi_oversold):
@@ -100,7 +127,19 @@ class Backtester:
         logging.info(f"Loaded {len(self.data)} bars for {self.symbol} from {self.start_date} to {self.end_date})")
         return True
 
-    def run_strategy(self, strategy_function, fast_ema_period, slow_ema_period, rsi_period, rsi_overbought, rsi_oversold, min_period_needed):
+    def run_strategy(
+        self,
+        strategy_function,
+        fast_ema_period,
+        slow_ema_period,
+        rsi_period,
+        rsi_overbought,
+        rsi_oversold,
+        min_period_needed,
+        sl_value=None,
+        tp_value=None,
+        is_percentage=False
+    ):
         if self.data is None:
             logging.error("Historical data not loaded. Please call load_historical_data() first.")
             return
@@ -169,13 +208,13 @@ class Backtester:
                     self.trades.append({'time': current_time, 'type': 'BUY', 'price': buy_price, 'volume': volume_to_trade, 'capital': self.capital})
                     logging.info(f"BUY at {buy_price:.5f} (close: {current_close:.5f}, spread: {self.spread} pips) on {current_time}. Capital: {self.capital:.2f}")
                     open_price = buy_price
-                    if self.sl_value is not None and self.tp_value is not None:
-                        if self.is_percentage:
-                            sl_price = open_price * (1 - self.sl_value)
-                            tp_price = open_price * (1 + self.tp_value)
+                    if sl_value is not None and tp_value is not None:
+                        if is_percentage:
+                            sl_price = open_price * (1 - sl_value)
+                            tp_price = open_price * (1 + tp_value)
                         else:
-                            sl_price = open_price - self.sl_value
-                            tp_price = open_price + self.tp_value
+                            sl_price = open_price - sl_value
+                            tp_price = open_price + tp_value
                 else:
                     logging.warning(f"Insufficient capital to BUY at {buy_price:.5f} on {current_time}. Capital: {self.capital:.2f}")
                     self.positions = 0 # No position opened
@@ -265,7 +304,17 @@ class Backtester:
             'max_drawdown': max_drawdown * 100  # Convert to percentage for consistency
         }
 
-    def optimize_parameters(self, fast_ema_range, slow_ema_range, rsi_period_range, rsi_overbought_range, rsi_oversold_range):
+    def optimize_parameters(
+        self,
+        fast_ema_range,
+        slow_ema_range,
+        rsi_period_range,
+        rsi_overbought_range,
+        rsi_oversold_range,
+        sl_values,
+        tp_values,
+        is_percentage
+    ):
         best_profit = -float('inf')
         best_params = {}
         optimization_results = []
@@ -282,48 +331,66 @@ class Backtester:
                         for rsi_os in rsi_oversold_range:
                             if rsi_os >= rsi_ob: # Skip invalid combinations
                                 continue
-                            
-                            logging.info(f"Testing Fast EMA: {fast_ema_p}, Slow EMA: {slow_ema_p}, RSI Period: {rsi_p}, Overbought: {rsi_ob}, Oversold: {rsi_os}...")
+                            for sl_value in sl_values:
+                                for tp_value in tp_values:
+                                    logging.info(f"Testing Fast EMA: {fast_ema_p}, Slow EMA: {slow_ema_p}, RSI Period: {rsi_p}, Overbought: {rsi_ob}, Oversold: {rsi_os}, SL: {sl_value}, TP: {tp_value}...")
 
-                            # Reset backtester state for each run
-                            self.capital = self.initial_capital
-                            self.positions = 0
-                            self.trades = []
-                            self.data = original_data.copy() # Use a fresh copy of data
+                                    # Reset backtester state for each run
+                                    self.capital = self.initial_capital
+                                    self.positions = 0
+                                    self.trades = []
+                                    self.data = original_data.copy() # Use a fresh copy of data
 
-                            min_period_needed = max(fast_ema_p, slow_ema_p, rsi_p)
-                            if min_period_needed >= len(self.data):
-                                logging.warning(f"Skipping due to insufficient data for current parameters. Min period needed: {min_period_needed}, Data length: {len(self.data)}")
-                                continue
-                            
-                            trade_log = self.run_strategy(indicator_strategy, fast_ema_p, slow_ema_p, rsi_p, rsi_ob, rsi_os, min_period_needed)
-                            results = self.analyze_results(trade_log)
+                                    min_period_needed = max(fast_ema_p, slow_ema_p, rsi_p)
+                                    if min_period_needed >= len(self.data):
+                                        logging.warning(f"Skipping due to insufficient data for current parameters. Min period needed: {min_period_needed}, Data length: {len(self.data)}")
+                                        continue
+                                    
+                                    trade_log = self.run_strategy(
+                                        indicator_strategy,
+                                        fast_ema_p,
+                                        slow_ema_p,
+                                        rsi_p,
+                                        rsi_ob,
+                                        rsi_os,
+                                        min_period_needed,
+                                        sl_value=sl_value,
+                                        tp_value=tp_value,
+                                        is_percentage=is_percentage
+                                    )
+                                    results = self.analyze_results(trade_log)
 
-                            if results and results['net_profit'] > best_profit:
-                                best_profit = results['net_profit']
-                                best_params = {
-                                    'fast_ema': fast_ema_p,
-                                    'slow_ema': slow_ema_p,
-                                    'rsi_period': rsi_p,
-                                    'rsi_overbought': rsi_ob,
-                                    'rsi_oversold': rsi_os
-                                }
+                                    if results and results['net_profit'] > best_profit:
+                                        best_profit = results['net_profit']
+                                        best_params = {
+                                            'fast_ema': fast_ema_p,
+                                            'slow_ema': slow_ema_p,
+                                            'rsi_period': rsi_p,
+                                            'rsi_overbought': rsi_ob,
+                                            'rsi_oversold': rsi_os,
+                                            'sl_value': sl_value,
+                                            'tp_value': tp_value,
+                                            'is_percentage': is_percentage
+                                        }
 
-                            optimization_results.append({
-                                'fast_ema': fast_ema_p,
-                                'slow_ema': slow_ema_p,
-                                'rsi_period': rsi_p,
-                                'rsi_overbought': rsi_ob,
-                                'rsi_oversold': rsi_os,
-                                'net_profit': results['net_profit'] if results else 0,
-                                'total_trades': results['total_trades'] if results else 0,
-                                'profit_factor': results['profit_factor'] if results else 0,
-                                'win_rate': results['win_rate'] if results else 0,
-                                'max_drawdown': results['max_drawdown'] if results else 0
-                            })
+                                    optimization_results.append({
+                                        'fast_ema': fast_ema_p,
+                                        'slow_ema': slow_ema_p,
+                                        'rsi_period': rsi_p,
+                                        'rsi_overbought': rsi_ob,
+                                        'rsi_oversold': rsi_os,
+                                        'sl_value': sl_value,
+                                        'tp_value': tp_value,
+                                        'net_profit': results['net_profit'] if results else 0,
+                                        'total_trades': results['total_trades'] if results else 0,
+                                        'profit_factor': results['profit_factor'] if results else 0,
+                                        'win_rate': results['win_rate'] if results else 0,
+                                        'max_drawdown': results['max_drawdown'] if results else 0
+                                    })
         logging.info("\n--- Indicator-Based Strategy Optimization Complete ---")
         if best_params:
             logging.info(f"Best Parameters: Fast EMA={best_params['fast_ema']}, Slow EMA={best_params['slow_ema']}, RSI Period={best_params['rsi_period']}, Overbought={best_params['rsi_overbought']}, Oversold={best_params['rsi_oversold']}")
+            logging.info(f"Recommended SL/TP: SL={best_params['sl_value']}, TP={best_params['tp_value']}, Percent={best_params['is_percentage']}")
             logging.info(f"Highest Net Profit: {best_profit:.2f}")
         else:
             logging.info("No profitable parameters found.")
@@ -334,92 +401,126 @@ class Backtester:
 def run_indicator_optimization(symbol, timeframe, start_dt, end_dt, ranges=None):
     if symbol.upper().startswith("BTCUSDm"):
         timeframe = mt5.TIMEFRAME_M5
+    optimization_start = datetime.now()
+    _ensure_backtest_file_handler()
+    try:
+        sl_value = None
+        tp_value = None
+        is_percentage = False
+        symbol_settings = None
+        try:
+            settings = load_symbol_settings([symbol]) or {}
+            symbol_settings = settings.get(symbol)
+            if symbol_settings:
+                sl_value = symbol_settings.get("sl_value")
+                tp_value = symbol_settings.get("tp_value")
+                is_percentage = bool(symbol_settings.get("is_percentage", False))
+        except Exception as exc:
+            logging.error(f"Failed to load symbol settings for backtest: {exc}")
 
-    if ranges is None:
-        ranges = {
-            "fast_ema_periods": range(10, 30, 5),
-            "slow_ema_periods": range(30, 80, 10),
-            "rsi_periods": range(10, 20, 2),
-            "rsi_overbought_levels": range(60, 85, 5),
-            "rsi_oversold_levels": range(15, 30, 5)
-            # "fast_ema_periods": range(10, 20, 5),
-            # "slow_ema_periods": range(40, 50, 10),
-            # "rsi_periods": range(10, 12, 2),
-            # "rsi_overbought_levels": range(65, 70, 5),
-            # "rsi_oversold_levels": range(15, 20, 5)
+        if ranges is None:
+            ranges = {
+                "fast_ema_periods": range(10, 30, 5),
+                "slow_ema_periods": range(20, 80, 10),
+                "rsi_periods": range(10, 20, 2),
+                "rsi_overbought_levels": range(60, 85, 5),
+                "rsi_oversold_levels": range(15, 30, 5),
+                "sl_values": None,
+                "tp_values": None
+            }
+
+        sl_values = ranges.get("sl_values")
+        tp_values = ranges.get("tp_values")
+        if not sl_values:
+            if sl_value is None:
+                sl_values = [1.0]
+            else:
+                sl_values = sorted(set([round(sl_value * 0.5, 6), sl_value, round(sl_value * 1.5, 6)]))
+        if not tp_values:
+            if tp_value is None:
+                tp_values = [1.0]
+            else:
+                tp_values = sorted(set([round(tp_value * 0.5, 6), tp_value, round(tp_value * 1.5, 6)]))
+
+        backtester = Backtester(
+            symbol,
+            timeframe,
+            start_dt,
+            end_dt,
+            sl_value=sl_value,
+            tp_value=tp_value,
+            is_percentage=is_percentage
+        )
+        if not backtester.load_historical_data():
+            logging.error("Backtesting failed: could not load historical data.")
+            return None
+
+        results_df = backtester.optimize_parameters(
+            ranges["fast_ema_periods"],
+            ranges["slow_ema_periods"],
+            ranges["rsi_periods"],
+            ranges["rsi_overbought_levels"],
+            ranges["rsi_oversold_levels"],
+            sl_values,
+            tp_values,
+            is_percentage
+        )
+        optimization_end = datetime.now()
+
+        if results_df.empty:
+            logging.warning("Optimization produced no results.")
+            return None
+
+        best_row = results_df.sort_values(by=["net_profit", "win_rate"], ascending=[False, False]).iloc[0]
+        best_params = {
+            "fast_ema": int(best_row["fast_ema"]),
+            "slow_ema": int(best_row["slow_ema"]),
+            "rsi_period": int(best_row["rsi_period"]),
+            "rsi_overbought": float(best_row["rsi_overbought"]),
+            "rsi_oversold": float(best_row["rsi_oversold"])
+        }
+        best_metrics = {
+            "net_profit": float(best_row["net_profit"]),
+            "total_trades": int(best_row["total_trades"]),
+            "profit_factor": float(best_row["profit_factor"]),
+            "win_rate": float(best_row["win_rate"]),
+            "max_drawdown": float(best_row["max_drawdown"]),
+            "backtest_duration_seconds": (optimization_end - optimization_start).total_seconds()
         }
 
-    sl_value = None
-    tp_value = None
-    is_percentage = False
-    try:
-        settings = load_symbol_settings([symbol]) or {}
-        symbol_settings = settings.get(symbol)
-        if symbol_settings:
-            sl_value = symbol_settings.get("sl_value")
-            tp_value = symbol_settings.get("tp_value")
-            is_percentage = bool(symbol_settings.get("is_percentage", False))
-    except Exception as exc:
-        logging.error(f"Failed to load symbol settings for backtest: {exc}")
+        payload = {
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "start_dt": start_dt.isoformat(),
+            "end_dt": end_dt.isoformat(),
+            "generated_at": datetime.now().isoformat(),
+            "best_params": best_params,
+            "best_metrics": best_metrics
+        }
 
-    backtester = Backtester(
-        symbol,
-        timeframe,
-        start_dt,
-        end_dt,
-        sl_value=sl_value,
-        tp_value=tp_value,
-        is_percentage=is_percentage
-    )
-    if not backtester.load_historical_data():
-        logging.error("Backtesting failed: could not load historical data.")
-        return None
+        try:
+            save_best_params(payload)
+            logging.info("Saved best parameters to MySQL.")
+            if "sl_value" in best_row and "tp_value" in best_row:
+                try:
+                    save_symbol_settings(
+                        symbol,
+                        {
+                            "volume": (symbol_settings or {}).get("volume", 0.01),
+                            "sl_value": float(best_row["sl_value"]),
+                            "tp_value": float(best_row["tp_value"]),
+                            "is_percentage": is_percentage
+                        }
+                    )
+                    logging.info("Updated symbol_settings with recommended SL/TP.")
+                except Exception as exc:
+                    logging.error(f"Failed to update symbol_settings with recommended SL/TP: {exc}")
+        except Exception as exc:
+            logging.error(f"Failed to save best parameters to MySQL: {exc}")
 
-    results_df = backtester.optimize_parameters(
-        ranges["fast_ema_periods"],
-        ranges["slow_ema_periods"],
-        ranges["rsi_periods"],
-        ranges["rsi_overbought_levels"],
-        ranges["rsi_oversold_levels"]
-    )
-
-    if results_df.empty:
-        logging.warning("Optimization produced no results.")
-        return None
-
-    best_row = results_df.sort_values(by=["net_profit", "win_rate"], ascending=[False, False]).iloc[0]
-    best_params = {
-        "fast_ema": int(best_row["fast_ema"]),
-        "slow_ema": int(best_row["slow_ema"]),
-        "rsi_period": int(best_row["rsi_period"]),
-        "rsi_overbought": float(best_row["rsi_overbought"]),
-        "rsi_oversold": float(best_row["rsi_oversold"])
-    }
-    best_metrics = {
-        "net_profit": float(best_row["net_profit"]),
-        "total_trades": int(best_row["total_trades"]),
-        "profit_factor": float(best_row["profit_factor"]),
-        "win_rate": float(best_row["win_rate"]),
-        "max_drawdown": float(best_row["max_drawdown"])
-    }
-
-    payload = {
-        "symbol": symbol,
-        "timeframe": timeframe,
-        "start_dt": start_dt.isoformat(),
-        "end_dt": end_dt.isoformat(),
-        "generated_at": datetime.now().isoformat(),
-        "best_params": best_params,
-        "best_metrics": best_metrics
-    }
-
-    try:
-        save_best_params(payload)
-        logging.info("Saved best parameters to MySQL.")
-    except Exception as exc:
-        logging.error(f"Failed to save best parameters to MySQL: {exc}")
-
-    return payload
+        return payload
+    finally:
+        _cleanup_backtest_log()
 
 
 if __name__ == "__main__":
