@@ -4,7 +4,7 @@ from datetime import datetime
 import talib # Import TA-Lib
 import time
 import logging
-from mysql_params import save_best_params
+from mysql_params import save_best_params, load_symbol_settings
 
 # Configure logging
 logging.basicConfig(
@@ -28,17 +28,30 @@ def indicator_strategy(data, fast_ema_period, slow_ema_period, rsi_period, rsi_o
 
     # Buy signal: fast EMA is above slow EMA, and RSI is not overbought
     if data['fast_ema'].iloc[-1] > data['slow_ema'].iloc[-1] and \
+       data['fast_ema'].iloc[-2] <= data['slow_ema'].iloc[-2] and \
        data['rsi'].iloc[-1] < rsi_overbought:
         return 1 # Buy
     # Sell signal: fast EMA is below slow EMA, and RSI is not oversold
     elif data['fast_ema'].iloc[-1] < data['slow_ema'].iloc[-1] and \
          data['rsi'].iloc[-1] > rsi_oversold:
-        return 0 # Sell/Close position
+        return -1 # Sell/Close position
     
     return 0 # Hold or no action
 
 class Backtester:
-    def __init__(self, symbol, timeframe, start_date, end_date, initial_capital=10000.0, commission=0.0, spread=0.3):
+    def __init__(
+        self,
+        symbol,
+        timeframe,
+        start_date,
+        end_date,
+        initial_capital=10000.0,
+        commission=0.0,
+        spread=0.3,
+        sl_value=None,
+        tp_value=None,
+        is_percentage=False
+    ):
         self.symbol = symbol
         self.timeframe = timeframe
         self.start_date = start_date
@@ -51,6 +64,9 @@ class Backtester:
         self.point = 0.0 # Initialize point
         self.positions = 0
         self.trades = []
+        self.sl_value = sl_value
+        self.tp_value = tp_value
+        self.is_percentage = is_percentage
 
     def load_historical_data(self):
         # Assuming mt5 is already initialized when this method is called.
@@ -95,6 +111,9 @@ class Backtester:
         self.capital = self.initial_capital
         self.positions = 0
         self.trades = []
+        open_price = None
+        sl_price = None
+        tp_price = None
 
         # We need enough data for the indicators to be calculated
         start_index = min_period_needed
@@ -106,6 +125,31 @@ class Backtester:
         for i in range(start_index, len(self.data)):
             current_time = self.data.index[i]
             current_close = self.data['close'].iloc[i]
+            current_high = self.data['high'].iloc[i]
+            current_low = self.data['low'].iloc[i]
+
+            if self.positions > 0 and sl_price is not None and tp_price is not None:
+                sl_hit = current_low <= sl_price
+                tp_hit = current_high >= tp_price
+                if sl_hit or tp_hit:
+                    exit_price = sl_price if sl_hit else tp_price
+                    proceeds = self.positions * exit_price * (1 - self.commission)
+                    self.capital += proceeds
+                    reason = "SL" if sl_hit else "TP"
+                    self.trades.append({
+                        'time': current_time,
+                        'type': 'SELL',
+                        'price': exit_price,
+                        'volume': self.positions,
+                        'capital': self.capital,
+                        'reason': reason
+                    })
+                    logging.info(f"{reason} hit at {exit_price:.5f} on {current_time}. Capital: {self.capital:.2f}")
+                    self.positions = 0
+                    open_price = None
+                    sl_price = None
+                    tp_price = None
+                    continue
 
             # Get signal from the strategy function
             # Pass only data up to the current point for realistic backtesting
@@ -124,11 +168,19 @@ class Backtester:
                     self.capital -= cost
                     self.trades.append({'time': current_time, 'type': 'BUY', 'price': buy_price, 'volume': volume_to_trade, 'capital': self.capital})
                     logging.info(f"BUY at {buy_price:.5f} (close: {current_close:.5f}, spread: {self.spread} pips) on {current_time}. Capital: {self.capital:.2f}")
+                    open_price = buy_price
+                    if self.sl_value is not None and self.tp_value is not None:
+                        if self.is_percentage:
+                            sl_price = open_price * (1 - self.sl_value)
+                            tp_price = open_price * (1 + self.tp_value)
+                        else:
+                            sl_price = open_price - self.sl_value
+                            tp_price = open_price + self.tp_value
                 else:
                     logging.warning(f"Insufficient capital to BUY at {buy_price:.5f} on {current_time}. Capital: {self.capital:.2f}")
                     self.positions = 0 # No position opened
 
-            elif signal == 0 and self.positions > 0: # Sell signal or close position
+            elif signal == -1 and self.positions > 0: # Sell signal or close position
                 # Calculate sell price with spread
                 sell_price = current_close - (self.spread * self.point)
                 proceeds = self.positions * sell_price * (1 - self.commission)
@@ -136,6 +188,9 @@ class Backtester:
                 self.trades.append({'time': current_time, 'type': 'SELL', 'price': sell_price, 'volume': self.positions, 'capital': self.capital})
                 logging.info(f"SELL (close) at {sell_price:.5f} (close: {current_close:.5f}, spread: {self.spread} pips) on {current_time}. Capital: {self.capital:.2f}")
                 self.positions = 0
+                open_price = None
+                sl_price = None
+                tp_price = None
 
         # If there's an open position at the end, close it
         if self.positions > 0:
@@ -167,7 +222,17 @@ class Backtester:
                     trade_profits.append(profit)
 
         if not trade_profits:
-            return {'net_profit': net_profit, 'profit_factor': 0, 'win_rate': 0, 'max_drawdown': 0}
+            return {
+                'net_profit': net_profit,
+                'total_trades': 0,
+                'winning_trades': 0,
+                'losing_trades': 0,
+                'win_rate': 0,
+                'gross_profit': 0,
+                'gross_loss': 0,
+                'profit_factor': 0,
+                'max_drawdown': 0
+            }
 
         total_trades = len(trade_profits)
         winning_trades = sum(1 for p in trade_profits if p > 0)
@@ -251,6 +316,7 @@ class Backtester:
                                 'rsi_overbought': rsi_ob,
                                 'rsi_oversold': rsi_os,
                                 'net_profit': results['net_profit'] if results else 0,
+                                'total_trades': results['total_trades'] if results else 0,
                                 'profit_factor': results['profit_factor'] if results else 0,
                                 'win_rate': results['win_rate'] if results else 0,
                                 'max_drawdown': results['max_drawdown'] if results else 0
@@ -274,7 +340,7 @@ def run_indicator_optimization(symbol, timeframe, start_dt, end_dt, ranges=None)
             "fast_ema_periods": range(10, 30, 5),
             "slow_ema_periods": range(30, 80, 10),
             "rsi_periods": range(10, 20, 2),
-            "rsi_overbought_levels": range(70, 85, 5),
+            "rsi_overbought_levels": range(60, 85, 5),
             "rsi_oversold_levels": range(15, 30, 5)
             # "fast_ema_periods": range(10, 20, 5),
             # "slow_ema_periods": range(40, 50, 10),
@@ -283,7 +349,28 @@ def run_indicator_optimization(symbol, timeframe, start_dt, end_dt, ranges=None)
             # "rsi_oversold_levels": range(15, 20, 5)
         }
 
-    backtester = Backtester(symbol, timeframe, start_dt, end_dt)
+    sl_value = None
+    tp_value = None
+    is_percentage = False
+    try:
+        settings = load_symbol_settings([symbol]) or {}
+        symbol_settings = settings.get(symbol)
+        if symbol_settings:
+            sl_value = symbol_settings.get("sl_value")
+            tp_value = symbol_settings.get("tp_value")
+            is_percentage = bool(symbol_settings.get("is_percentage", False))
+    except Exception as exc:
+        logging.error(f"Failed to load symbol settings for backtest: {exc}")
+
+    backtester = Backtester(
+        symbol,
+        timeframe,
+        start_dt,
+        end_dt,
+        sl_value=sl_value,
+        tp_value=tp_value,
+        is_percentage=is_percentage
+    )
     if not backtester.load_historical_data():
         logging.error("Backtesting failed: could not load historical data.")
         return None
@@ -310,6 +397,7 @@ def run_indicator_optimization(symbol, timeframe, start_dt, end_dt, ranges=None)
     }
     best_metrics = {
         "net_profit": float(best_row["net_profit"]),
+        "total_trades": int(best_row["total_trades"]),
         "profit_factor": float(best_row["profit_factor"]),
         "win_rate": float(best_row["win_rate"]),
         "max_drawdown": float(best_row["max_drawdown"])

@@ -13,6 +13,8 @@ from mysql_params import (
     save_last_backtest_date,
     seed_symbol_settings,
     load_symbol_settings,
+    load_risk_state,
+    save_risk_state,
 )
 
 # Setup logging
@@ -77,6 +79,9 @@ def run_daily_backtest(symbol, timeframe):
     return None
 
 def main(trade_action_sleep_duration=900): # Default sleep duration after a trade action in seconds
+    MAX_DAILY_LOSS_PCT = -3
+    MAX_WEEKLY_LOSS_PCT = -7
+    MAX_CONSECUTIVE_LOSSES = 5
     # --- MT5 Initialization with Retry Logic ---
     max_init_retries = 5
     init_retry_delay = 10 # seconds
@@ -118,12 +123,49 @@ def main(trade_action_sleep_duration=900): # Default sleep duration after a trad
     }
 
     buy_sleep_by_symbol = {
-        "BTCUSDm": 60 * 3 * 5
+        "BTCUSDm": 60 * 3 * 5,
+        "XAUUSDc": 60 * 1 * 1
     }
 
 
     # Dictionary to keep track of order state (is_order, sl, tp) per symbol
     order_states = {symbol: {"is_order": False, "sl": 0, "tp": 0} for symbol in symbols_to_trade}
+    consecutive_losses = {symbol: 0 for symbol in symbols_to_trade}
+
+    account_info = mt5.account_info()
+    current_day = datetime.now().date()
+    current_week_year, current_week_num, _ = datetime.now().isocalendar()
+    daily_start_balance = account_info.balance if account_info else None
+    weekly_start_balance = account_info.balance if account_info else None
+    try:
+        global_risk_state = load_risk_state("global")
+    except Exception as exc:
+        logger.error(f"Failed to load global risk state from MySQL: {exc}")
+        global_risk_state = None
+    if global_risk_state:
+        if global_risk_state.get("current_day") == current_day and global_risk_state.get("daily_start_balance") is not None:
+            daily_start_balance = global_risk_state["daily_start_balance"]
+        if global_risk_state.get("week_year") == current_week_year and global_risk_state.get("week_num") == current_week_num and global_risk_state.get("weekly_start_balance") is not None:
+            weekly_start_balance = global_risk_state["weekly_start_balance"]
+    try:
+        save_risk_state(
+            "global",
+            current_day=current_day,
+            week_year=current_week_year,
+            week_num=current_week_num,
+            daily_start_balance=daily_start_balance,
+            weekly_start_balance=weekly_start_balance,
+            consecutive_losses=0
+        )
+    except Exception as exc:
+        logger.error(f"Failed to save global risk state to MySQL: {exc}")
+    for symbol in symbols_to_trade:
+        try:
+            symbol_state = load_risk_state(f"symbol:{symbol}")
+            if symbol_state:
+                consecutive_losses[symbol] = symbol_state.get("consecutive_losses", 0)
+        except Exception as exc:
+            logger.error(f"[{symbol}] Failed to load risk state from MySQL: {exc}")
 
     logger.info(f"Monitoring multiple symbols with indicator-based strategy: {symbols_to_trade}...")
 
@@ -141,6 +183,41 @@ def main(trade_action_sleep_duration=900): # Default sleep duration after a trad
     while True: # Run continuously for paper trading
         check_sleep_duration = 5 * 5 if any(s.upper() == "BTCUSDM" for s in symbols_to_trade) else 5
         time.sleep(check_sleep_duration) # Check every 5 seconds
+        account_info = mt5.account_info()
+        today = datetime.now().date()
+        new_week_year, new_week_num, _ = datetime.now().isocalendar()
+        if today != current_day:
+            current_day = today
+            if account_info:
+                daily_start_balance = account_info.balance
+            try:
+                save_risk_state(
+                    "global",
+                    current_day=current_day,
+                    week_year=new_week_year,
+                    week_num=new_week_num,
+                    daily_start_balance=daily_start_balance,
+                    weekly_start_balance=weekly_start_balance,
+                    consecutive_losses=0
+                )
+            except Exception as exc:
+                logger.error(f"Failed to save daily risk state to MySQL: {exc}")
+        if (new_week_year, new_week_num) != (current_week_year, current_week_num):
+            current_week_year, current_week_num = new_week_year, new_week_num
+            if account_info:
+                weekly_start_balance = account_info.balance
+            try:
+                save_risk_state(
+                    "global",
+                    current_day=current_day,
+                    week_year=current_week_year,
+                    week_num=current_week_num,
+                    daily_start_balance=daily_start_balance,
+                    weekly_start_balance=weekly_start_balance,
+                    consecutive_losses=0
+                )
+            except Exception as exc:
+                logger.error(f"Failed to save weekly risk state to MySQL: {exc}")
 
         for symbol in symbols_to_trade:
                 best_params_cache[symbol] = load_best_params(symbol, symbol_timeframes.get(symbol, mt5.TIMEFRAME_M1))
@@ -211,6 +288,22 @@ def main(trade_action_sleep_duration=900): # Default sleep duration after a trad
             per_symbol_trade_sleep = trade_action_sleep_by_symbol.get(symbol, trade_action_sleep_duration)
             per_symbol_buy_sleep = buy_sleep_by_symbol.get(symbol, 180)
 
+            if account_info and daily_start_balance and daily_start_balance > 0:
+                daily_loss_pct = ((account_info.balance - daily_start_balance) / daily_start_balance) * 100
+                if daily_loss_pct <= MAX_DAILY_LOSS_PCT:
+                    logger.info(f"[{symbol}] Skipping trading because daily loss {daily_loss_pct:.2f}% <= {MAX_DAILY_LOSS_PCT}%")
+                    continue
+
+            if account_info and weekly_start_balance and weekly_start_balance > 0:
+                weekly_loss_pct = ((account_info.balance - weekly_start_balance) / weekly_start_balance) * 100
+                if weekly_loss_pct <= MAX_WEEKLY_LOSS_PCT:
+                    logger.info(f"[{symbol}] Skipping trading because weekly loss {weekly_loss_pct:.2f}% <= {MAX_WEEKLY_LOSS_PCT}%")
+                    continue
+
+            if consecutive_losses.get(symbol, 0) >= MAX_CONSECUTIVE_LOSSES:
+                logger.info(f"[{symbol}] Skipping trading because consecutive losses >= {MAX_CONSECUTIVE_LOSSES}")
+                continue
+
             if current_order_state["is_order"]:
                 logger.info(f"[{symbol}] current last: {current_last}, sl: {current_order_state['sl']:.4f}, tp: {current_order_state['tp']:.4f}")
                 if current_last <= current_order_state["sl"]:
@@ -225,10 +318,10 @@ def main(trade_action_sleep_duration=900): # Default sleep duration after a trad
                     time.sleep(per_symbol_trade_sleep)
                     continue
 
-            # net_profit = symbol_params.get("net_profit")
-            # if net_profit is not None and net_profit < 0:
-            #     logger.info(f"[{symbol}] Skipping trading because net_profit < 0 from backtest: {net_profit}")
-            #     continue
+            win_rate = symbol_params.get("win_rate")
+            if win_rate is not None and win_rate < 60:
+                logger.info(f"[{symbol}] Skipping trading because win_rate < 60 from backtest: {win_rate}")
+                continue
 
             # --- Get Signal from Indicator Strategy ---
             signal = None
@@ -310,6 +403,17 @@ def main(trade_action_sleep_duration=900): # Default sleep duration after a trad
                             result = close_position(position=pos, price=current_bid)
                             if result.retcode == mt5.TRADE_RETCODE_DONE:
                                 logger.info(f"[{symbol}] Closed BUY position successfully! Ticket: {result.order}")
+                                if current_bid <= pos.price_open:
+                                    consecutive_losses[symbol] = consecutive_losses.get(symbol, 0) + 1
+                                else:
+                                    consecutive_losses[symbol] = 0
+                                try:
+                                    save_risk_state(
+                                        f"symbol:{symbol}",
+                                        consecutive_losses=consecutive_losses.get(symbol, 0)
+                                    )
+                                except Exception as exc:
+                                    logger.error(f"[{symbol}] Failed to save risk state to MySQL: {exc}")
                             else:
                                 logger.error(f"[{symbol}] Failed to close BUY position: {result.comment}, Retcode: {result.retcode}")
                             current_order_state["is_order"] = False
